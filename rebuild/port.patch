@@ -1,0 +1,258 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 11d7ac2..8bb2ebe 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -11,9 +11,9 @@ project(so_loader C CXX)
+ include("${VITASDK}/share/vita.cmake" REQUIRED)
+ 
+ # Vita application configuration
+-set(VITA_APP_NAME "so-loader")
+-set(VITA_TITLEID "SLDR00000")
+-set(VITA_VPKNAME "so_loader")
++set(VITA_APP_NAME "Stick Hero")
++set(VITA_TITLEID "STHR00001")
++set(VITA_VPKNAME "StickHero")
+ set(VITA_VERSION "01.00")
+ set(VITA_MKSFOEX_FLAGS "-d ATTRIBUTE2=12")
+ 
+@@ -22,8 +22,8 @@ set(PSVITAIP "192.168.0.198" CACHE STRING "PSVita IP (for FTP access)")
+ set(PARSECOREPATH "$ENV{PARSECOREPATH}" CACHE STRING "vita-parse-core main.py")
+ 
+ # Game-specific definitions
+-set(DATA_PATH "ux0:data/gamename/") # Path to data (with trailing /)
+-set(SO_PATH "${DATA_PATH}main.so") # Path to .so
++set(DATA_PATH "ux0:data/stickhero/") # Path to data (with trailing /)
++set(SO_PATH "${DATA_PATH}libstickhero.so") # Path to .so
+ add_definitions(-DDATA_PATH="${DATA_PATH}" -DSO_PATH="${SO_PATH}")
+ 
+ # Port type
+@@ -80,7 +80,7 @@ else()
+ endif()
+ 
+ # makes sincos, sincosf, etc. visible
+-add_definitions(-D_GNU_SOURCE -D__POSIX_VISIBLE=999999)
++add_definitions(-DIOAPI_NO_64 -D_GNU_SOURCE -D__POSIX_VISIBLE=999999)
+ 
+ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -mfloat-abi=softfp -std=gnu11 -Wno-deprecated")
+ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wl,-q -mfloat-abi=softfp -std=gnu++20 -Wno-write-strings -Wno-psabi")
+@@ -95,6 +95,11 @@ endif()
+ 
+ set(SOURCES
+     source/main.c
++    source/audio.c
++    source/gfx.c
++    source/viewport.c
++    source/unzip.c
++    source/ioapi.c
+     source/dynlib.c
+     source/java.c
+     source/patch.c
+@@ -137,44 +141,6 @@ if(NDK_PORT)
+   add_dependencies(${CMAKE_PROJECT_NAME} FalsoNDK)
+ endif()
+ 
+-# VitaGL built from lib/vitagl via its own Makefile.
+-# Made this way so that testing quick adjustments to VitaGL is possible,
+-# as well as changing build flags in a fast and efficient way.
+-separate_arguments(VITAGL_MAKE_ARGS UNIX_COMMAND "${VITAGL_MAKE_FLAGS}")
+-
+-set(VITAGL_DIR ${CMAKE_SOURCE_DIR}/lib/vitagl)
+-set(VITAGL_LIB ${VITAGL_DIR}/libvitaGL.a)
+-
+-# Force a full rebuild of vitaGL whenever VITAGL_MAKE_FLAGS change
+-set(VITAGL_FLAGS_STAMP ${CMAKE_BINARY_DIR}/vitagl_flags.stamp)
+-set(vitagl_old_flags "")
+-if (EXISTS ${VITAGL_FLAGS_STAMP})
+-  file(READ ${VITAGL_FLAGS_STAMP} vitagl_old_flags)
+-endif()
+-if (NOT vitagl_old_flags STREQUAL VITAGL_MAKE_FLAGS)
+-  file(GLOB_RECURSE vitagl_stale_objs ${VITAGL_DIR}/source/*.o)
+-  file(REMOVE ${vitagl_stale_objs} ${VITAGL_LIB})
+-  file(WRITE ${VITAGL_FLAGS_STAMP} "${VITAGL_MAKE_FLAGS}")
+-endif()
+-
+-include(ProcessorCount)
+-ProcessorCount(VITAGL_NPROC)
+-if (VITAGL_NPROC EQUAL 0)
+-  set(VITAGL_NPROC 4)
+-endif()
+-
+-add_custom_target(vitaGL_build
+-                  COMMAND make -C ${VITAGL_DIR} -j${VITAGL_NPROC} ${VITAGL_MAKE_ARGS}
+-                  BYPRODUCTS ${VITAGL_LIB}
+-                  COMMENT "Building VitaGL"
+-                  VERBATIM)
+-
+-add_library(vitaGL STATIC IMPORTED)
+-set_target_properties(vitaGL PROPERTIES
+-                      IMPORTED_LOCATION ${VITAGL_LIB}
+-                      INTERFACE_INCLUDE_DIRECTORIES ${VITAGL_DIR}/source)
+-add_dependencies(${CMAKE_PROJECT_NAME} vitaGL_build)
+-
+ target_include_directories(${CMAKE_PROJECT_NAME} SYSTEM
+                            PUBLIC ${CMAKE_SOURCE_DIR}/lib
+                            )
+@@ -191,16 +157,6 @@ endif()
+ 
+ target_link_libraries(${CMAKE_PROJECT_NAME}
+                       -Wl,--whole-archive pthread -Wl,--no-whole-archive
+-                      OpenSLES
+-                      sndfile
+-                      mp3lame
+-                      mpg123
+-                      opus
+-                      vorbis
+-                      ogg
+-                      vorbisenc
+-                      vorbisfile
+-                      FLAC
+                       stdc++
+                       vitaGL
+                       vitashark
+diff --git a/source/dynlib.c b/source/dynlib.c
+index ebcbdc8..3ffbedf 100644
+--- a/source/dynlib.c
++++ b/source/dynlib.c
+@@ -44,8 +44,6 @@
+ #include <libc_bridge/libc_bridge.h>
+ #endif
+ 
+-#include <SLES/OpenSLES.h>
+-#include <SLES/OpenSLES_Android.h>
+ 
+ #include "reimpl/errno.h"
+ #include "reimpl/io.h"
+@@ -133,6 +131,16 @@ static FILE __sF_fake[3];
+ 
+ void *dlsym_soloader(void * handle, const char * symbol);
+ 
++extern void glViewport_rot();
++extern void glScissor_rot();
++extern void glGetUniformLocation_rot();
++extern void glUniformMatrix4fv_rot();
++extern void glBindFramebuffer_rot(GLenum, GLuint);
++#include <zlib.h>
++#include <math.h>
++#include <getopt.h>
++static int isnan_w(double d) { return __builtin_isnan(d); }
++
+ so_default_dynlib default_dynlib[] = {
+         // Common C/C++ internals
+         { "_ZNSt8bad_castD1Ev", (uintptr_t)&_ZNSt8bad_castD1Ev },
+@@ -416,6 +430,17 @@ so_default_dynlib default_dynlib[] = {
+         { "execv", (uintptr_t)&ret0 },
+         { "fclose", (uintptr_t)&fclose_soloader },
+         { "fcntl", (uintptr_t)&fcntl_soloader },
++        { "deflateParams", (uintptr_t)&deflateParams },
++        { "fabsf", (uintptr_t)&fabsf },
++        { "getopt", (uintptr_t)&ret0 },
++        { "gzread", (uintptr_t)&gzread },
++        { "inflateCopy", (uintptr_t)&inflateCopy },
++        { "inflateSync", (uintptr_t)&inflateSync },
++        { "isnan", (uintptr_t)&isnan_w },
++        { "isnanf", (uintptr_t)&ret0 },
++        { "optarg", (uintptr_t)&optarg },
++        { "optind", (uintptr_t)&optind },
++        { "writev", (uintptr_t)&ret0 },
+         { "fopen", (uintptr_t)&fopen_soloader },
+         { "fstat", (uintptr_t)&fstat_soloader },
+         { "fsync", (uintptr_t)&fsync_soloader },
+@@ -572,7 +597,7 @@ so_default_dynlib default_dynlib[] = {
+         { "glAttachShader", (uintptr_t)&glAttachShader },
+         { "glBindAttribLocation", (uintptr_t)&glBindAttribLocation },
+         { "glBindBuffer", (uintptr_t)&glBindBuffer },
+-        { "glBindFramebuffer", (uintptr_t)&glBindFramebuffer },
++        { "glBindFramebuffer", (uintptr_t)&glBindFramebuffer_rot },
+         { "glBindFramebufferOES", (uintptr_t)&glBindFramebuffer },
+         { "glBindRenderbuffer", (uintptr_t)&glBindRenderbuffer },
+         { "glBindRenderbufferOES", (uintptr_t)&glBindRenderbuffer },
+@@ -603,8 +628,8 @@ so_default_dynlib default_dynlib[] = {
+         { "glColor4x", (uintptr_t)&glColor4x },
+         { "glColorMask", (uintptr_t)&glColorMask },
+         { "glColorPointer", (uintptr_t)&glColorPointer },
+-        { "glCompileShader", (uintptr_t)&glCompileShader_soloader },
+-        { "glCompressedTexImage2D", (uintptr_t)&glCompressedTexImage2D },
++        { "glCompileShader", (uintptr_t)&glCompileShader_soloader },
++        { "glCompressedTexImage2D", (uintptr_t)&glCompressedTexImage2D },
+         { "glCompressedTexSubImage2D", (uintptr_t)&ret0 },
+         { "glCopyTexImage2D", (uintptr_t)&glCopyTexImage2D },
+         { "glCopyTexSubImage2D", (uintptr_t)&glCopyTexSubImage2D },
+@@ -628,8 +653,8 @@ so_default_dynlib default_dynlib[] = {
+         { "glDisable", (uintptr_t)&glDisable },
+         { "glDisableClientState", (uintptr_t)&glDisableClientState },
+         { "glDisableVertexAttribArray", (uintptr_t)&glDisableVertexAttribArray },
+-        { "glDrawArrays", (uintptr_t)&glDrawArrays },
+-        { "glDrawElements", (uintptr_t)&glDrawElements },
++        { "glDrawArrays", (uintptr_t)&glDrawArrays },
++        { "glDrawElements", (uintptr_t)&glDrawElements },
+         { "glDrawTexfOES", (uintptr_t)&ret0 },
+         { "glDrawTexfvOES", (uintptr_t)&ret0 },
+         { "glDrawTexiOES", (uintptr_t)&ret0 },
+@@ -698,7 +723,7 @@ so_default_dynlib default_dynlib[] = {
+         { "glGetTexParameterfv", (uintptr_t)&ret0 },
+         { "glGetTexParameteriv", (uintptr_t)&ret0 },
+         { "glGetTexParameterxv", (uintptr_t)&ret0 },
+-        { "glGetUniformLocation", (uintptr_t)&glGetUniformLocation },
++        { "glGetUniformLocation", (uintptr_t)&glGetUniformLocation_rot },
+         { "glHint", (uintptr_t)&glHint },
+         { "glIsBuffer", (uintptr_t)&ret0 },
+         { "glIsRenderbuffer", (uintptr_t)&glIsRenderbuffer },
+@@ -716,7 +741,7 @@ so_default_dynlib default_dynlib[] = {
+         { "glLightxv", (uintptr_t)&glLightxv },
+         { "glLineWidth", (uintptr_t)&glLineWidth },
+         { "glLineWidthx", (uintptr_t)&glLineWidthx },
+-        { "glLinkProgram", (uintptr_t)&glLinkProgram },
++        { "glLinkProgram", (uintptr_t)&glLinkProgram },
+         { "glLoadIdentity", (uintptr_t)&glLoadIdentity },
+         { "glLoadMatrixf", (uintptr_t)&glLoadMatrixf },
+         { "glLoadMatrixx", (uintptr_t)&glLoadMatrixx },
+@@ -761,7 +786,7 @@ so_default_dynlib default_dynlib[] = {
+         { "glSampleCoveragex", (uintptr_t)&ret0 },
+         { "glScalef", (uintptr_t)&glScalef },
+         { "glScalex", (uintptr_t)&glScalex },
+-        { "glScissor", (uintptr_t)&glScissor },
++        { "glScissor", (uintptr_t)&glScissor_rot },
+         { "glShadeModel", (uintptr_t)&glShadeModel },
+         { "glShaderSource", (uintptr_t)&glShaderSource_soloader },
+         { "glStencilFunc", (uintptr_t)&glStencilFunc },
+@@ -782,7 +807,7 @@ so_default_dynlib default_dynlib[] = {
+         { "glTexGenivOES", (uintptr_t)&ret0 },
+         { "glTexGenxOES", (uintptr_t)&ret0 },
+         { "glTexGenxvOES", (uintptr_t)&ret0 },
+-        { "glTexImage2D", (uintptr_t)&glTexImage2D },
++        { "glTexImage2D", (uintptr_t)&glTexImage2D },
+         { "glTexParameterf", (uintptr_t)&glTexParameterf },
+         { "glTexParameterfv", (uintptr_t)&ret0 },
+         { "glTexParameteri", (uintptr_t)&glTexParameteri },
+@@ -810,7 +835,7 @@ so_default_dynlib default_dynlib[] = {
+         { "glUniform4iv", (uintptr_t)&glUniform4iv },
+         { "glUniformMatrix2fv", (uintptr_t)&glUniformMatrix2fv },
+         { "glUniformMatrix3fv", (uintptr_t)&glUniformMatrix3fv },
+-        { "glUniformMatrix4fv", (uintptr_t)&glUniformMatrix4fv },
++        { "glUniformMatrix4fv", (uintptr_t)&glUniformMatrix4fv_rot },
+         { "glUnmapBuffer", (uintptr_t)&glUnmapBuffer },
+         { "glUnmapBufferOES", (uintptr_t)&glUnmapBuffer },
+         { "glUseProgram", (uintptr_t)&glUseProgram },
+@@ -819,21 +844,11 @@ so_default_dynlib default_dynlib[] = {
+         { "glVertexAttrib4fv", (uintptr_t)&glVertexAttrib4fv },
+         { "glVertexAttribPointer", (uintptr_t)&glVertexAttribPointer },
+         { "glVertexPointer", (uintptr_t)&glVertexPointer },
+-        { "glViewport", (uintptr_t)&glViewport },
++        { "glViewport", (uintptr_t)&glViewport_rot },
+         { "glWeightPointerOES", (uintptr_t)&ret0 },
+ 
+ 
+         // OpenSLES
+-        { "SL_IID_ENGINE", (uintptr_t)&SL_IID_ENGINE },
+-        { "SL_IID_ANDROIDSIMPLEBUFFERQUEUE", (uintptr_t)&SL_IID_ANDROIDSIMPLEBUFFERQUEUE },
+-        { "SL_IID_BUFFERQUEUE", (uintptr_t)&SL_IID_BUFFERQUEUE },
+-        { "SL_IID_METADATAEXTRACTION", (uintptr_t)&SL_IID_METADATAEXTRACTION },
+-        { "SL_IID_PITCH", (uintptr_t)&SL_IID_PITCH },
+-        { "SL_IID_PLAY", (uintptr_t)&SL_IID_PLAY },
+-        { "SL_IID_PREFETCHSTATUS", (uintptr_t)&SL_IID_PREFETCHSTATUS },
+-        { "SL_IID_SEEK", (uintptr_t)&SL_IID_SEEK },
+-        { "SL_IID_VOLUME", (uintptr_t)&SL_IID_VOLUME },
+-        { "slCreateEngine", (uintptr_t)&slCreateEngine },
+ 
+ 
+         // Pthread
